@@ -1,15 +1,22 @@
+import importlib
 import json
 import re
 import warnings
 from abc import ABC, abstractmethod
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 from transformers import PreTrainedTokenizer
 
 from .template import ChatTemplate
 
-__all__ = ["GeneralParser", "GLMParser", "HarmonyParser", "ThinkingParser"]
+__all__ = [
+    "GeneralParser",
+    "GLMParser",
+    "HarmonyParser",
+    "KimiK3Parser",
+    "ThinkingParser",
+]
 
 
 class Parser(ABC):
@@ -505,6 +512,327 @@ class ThinkingParser(GeneralParser):
         return super().parse(
             conversation, max_length, preformatted, train_only_last_turn, tool, **kwargs
         )
+
+
+class KimiK3Parser(Parser):
+    """Tokenize Kimi-K3 XTML without flattening its encoding segments.
+
+    Kimi-K3's Python chat renderer assigns ``allow_special`` per segment.
+    Re-encoding the rendered string would turn special-looking user text into
+    structural tokens, so both token IDs and the assistant loss mask are
+    derived from the tokenizer's native ``build_chat_segments`` representation.
+    """
+
+    _OPEN_TOKEN = "<|open|>"
+    _CLOSE_TOKEN = "<|close|>"
+    _SEP_TOKEN = "<|sep|>"
+    _END_OF_MSG_TOKEN = "<|end_of_msg|>"
+    _RENDER_KWARGS = {
+        "image_prompts",
+        "response_format",
+        "response_schema",
+        "thinking",
+        "thinking_effort",
+        "tool_choice",
+    }
+
+    def __init__(
+        self,
+        tokenizer: PreTrainedTokenizer,
+        chat_template: ChatTemplate,
+    ):
+        super().__init__(tokenizer, chat_template)
+
+    @staticmethod
+    def _maybe_load_json(value: Any) -> Any:
+        if not isinstance(value, str) or not value:
+            return value
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return value
+
+    @staticmethod
+    def _load_json_container(value: Any, field: str) -> Any:
+        if not isinstance(value, str):
+            return value
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"Kimi-K3 {field} must contain valid JSON") from error
+
+    @staticmethod
+    def _normalize_thinking(value: Any) -> bool:
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized == "true":
+                return True
+            if normalized == "false":
+                return False
+            raise ValueError(
+                "Kimi-K3 'thinking' must be a boolean or one of 'true'/'false'"
+            )
+        return bool(value)
+
+    def _prepare_messages(self, conversation: "Conversation") -> List[Dict[str, Any]]:
+        if not isinstance(conversation, list) or not conversation:
+            raise ValueError("Kimi-K3 conversation must be a non-empty list")
+
+        messages = []
+        for index, message in enumerate(conversation):
+            if not isinstance(message, dict):
+                raise TypeError(f"Kimi-K3 message {index} must be a dictionary")
+
+            role = message.get("role", message.get("from", ""))
+            if role in ("human", "user"):
+                role = "user"
+            elif role in ("gpt", "assistant"):
+                role = "assistant"
+            elif role == "developer":
+                # Match SGLang's OpenAI request normalization for Kimi-K3.
+                role = "system"
+
+            if role not in {"system", "user", "assistant", "tool"}:
+                raise ValueError(f"Unsupported Kimi-K3 message role: {role!r}")
+
+            if "content" in message:
+                content = message["content"]
+            else:
+                content = message.get("value", "")
+            if content is None:
+                content = ""
+
+            normalized = {
+                key: value
+                for key, value in message.items()
+                if value not in (None, "")
+            }
+            normalized.pop("from", None)
+            normalized.pop("value", None)
+            normalized["role"] = role
+            normalized["content"] = content
+
+            for field in ("tool_calls", "tools"):
+                if field in normalized:
+                    parsed = self._load_json_container(normalized[field], field)
+                    if parsed in (None, [], {}):
+                        normalized.pop(field)
+                    else:
+                        normalized[field] = parsed
+            messages.append(normalized)
+
+        return messages
+
+    def _prepare_tools(self, tools: Any) -> Optional[List[Dict[str, Any]]]:
+        if tools in (None, "", []):
+            return None
+        tools = self._load_json_container(tools, "tools")
+        if isinstance(tools, dict):
+            tools = [tools]
+        if not isinstance(tools, list):
+            raise TypeError("Kimi-K3 tools must be a list or dictionary")
+        return tools or None
+
+    def _prepare_render_kwargs(self, kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        render_kwargs = {
+            key: value
+            for key, value in kwargs.items()
+            if key in self._RENDER_KWARGS and value not in (None, "")
+        }
+
+        legacy_thinking = kwargs.get("enable_thinking")
+        thinking = render_kwargs.get("thinking")
+        if thinking is None:
+            thinking = (
+                self.chat_template.enable_thinking
+                if legacy_thinking is None
+                else legacy_thinking
+            )
+        render_kwargs["thinking"] = self._normalize_thinking(thinking)
+
+        for key in (
+            "image_prompts",
+            "response_format",
+            "response_schema",
+            "thinking_effort",
+            "tool_choice",
+        ):
+            if key in render_kwargs:
+                render_kwargs[key] = self._maybe_load_json(render_kwargs[key])
+
+        # Kimi-K3's tokenizer applies this default before build_chat_segments.
+        # Supplying it explicitly keeps the segment and native-token paths equal.
+        render_kwargs.setdefault("thinking_effort", "max")
+        return render_kwargs
+
+    def _get_segment_builder(self):
+        builder = getattr(self.tokenizer, "build_chat_segments", None)
+        if callable(builder):
+            return builder
+
+        tokenizer_module = importlib.import_module(self.tokenizer.__class__.__module__)
+        builder = getattr(tokenizer_module, "build_chat_segments", None)
+        if not callable(builder):
+            raise TypeError(
+                "Kimi-K3 tokenizer must expose build_chat_segments in its "
+                "tokenization module"
+            )
+        return builder
+
+    @staticmethod
+    def _normalize_token_ids(encoded: Any) -> List[int]:
+        if hasattr(encoded, "input_ids"):
+            encoded = encoded.input_ids
+        elif isinstance(encoded, dict):
+            encoded = encoded["input_ids"]
+
+        if isinstance(encoded, torch.Tensor):
+            encoded = encoded.detach().cpu().tolist()
+        if encoded and isinstance(encoded[0], list):
+            if len(encoded) != 1:
+                raise ValueError("Kimi-K3 parser expects one conversation at a time")
+            encoded = encoded[0]
+        return [int(token_id) for token_id in encoded]
+
+    @staticmethod
+    def _is_assistant_message_header(header: str) -> bool:
+        return header.startswith("message") and bool(
+            re.search(r'(?:^|\s)role="assistant"(?:\s|$)', header)
+        )
+
+    def _encode_segments_with_turn_ids(
+        self, segments: List[Any]
+    ) -> Tuple[List[int], List[int], int]:
+        encode_segments = getattr(self.tokenizer, "_encode_chat_segments", None)
+        if not callable(encode_segments):
+            raise TypeError("Kimi-K3 tokenizer must expose _encode_chat_segments")
+
+        token_ids: List[int] = []
+        token_turn_ids: List[int] = []
+        active_turn: Optional[int] = None
+        turn_count = 0
+        tag_control: Optional[str] = None
+        tag_parts: List[str] = []
+        awaiting_assistant_end = False
+
+        for segment in segments:
+            text = str(segment.text)
+            allow_special = bool(segment.allow_special)
+            segment_ids = self._normalize_token_ids(encode_segments([segment]))
+            token_ids.extend(segment_ids)
+            token_turn_ids.extend(
+                [active_turn if active_turn is not None else -1] * len(segment_ids)
+            )
+
+            if allow_special and text in (self._OPEN_TOKEN, self._CLOSE_TOKEN):
+                tag_control = text
+                tag_parts = []
+                continue
+
+            if tag_control is not None:
+                if allow_special and text == self._SEP_TOKEN:
+                    header = "".join(tag_parts).strip()
+                    if (
+                        tag_control == self._OPEN_TOKEN
+                        and self._is_assistant_message_header(header)
+                    ):
+                        if active_turn is not None:
+                            raise ValueError("Nested Kimi-K3 assistant messages")
+                        active_turn = turn_count
+                        turn_count += 1
+                    elif (
+                        tag_control == self._CLOSE_TOKEN
+                        and header == "message"
+                        and active_turn is not None
+                    ):
+                        awaiting_assistant_end = True
+                    tag_control = None
+                    tag_parts = []
+                else:
+                    tag_parts.append(text)
+                continue
+
+            if (
+                allow_special
+                and text == self._END_OF_MSG_TOKEN
+                and active_turn is not None
+            ):
+                if not awaiting_assistant_end:
+                    raise ValueError(
+                        "Kimi-K3 assistant message ended without a close tag"
+                    )
+                active_turn = None
+                awaiting_assistant_end = False
+
+        if active_turn is not None:
+            raise ValueError("Unterminated Kimi-K3 assistant message")
+        return token_ids, token_turn_ids, turn_count
+
+    def parse(
+        self,
+        conversation: "Conversation",
+        max_length: int,
+        preformatted: bool = False,
+        train_only_last_turn: bool = False,
+        tool: Optional[List[Dict]] = None,
+        **kwargs,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if preformatted:
+            raise ValueError(
+                "Kimi-K3 preformatted strings cannot preserve allow_special "
+                "segment metadata; pass structured messages instead"
+            )
+        if max_length is not None and max_length < 0:
+            raise ValueError("max_length must be non-negative")
+
+        messages = self._prepare_messages(conversation)
+        tools = self._prepare_tools(tool)
+        render_kwargs = self._prepare_render_kwargs(kwargs)
+
+        segment_builder = self._get_segment_builder()
+        segments = segment_builder(
+            messages,
+            tools=tools,
+            add_generation_prompt=False,
+            **render_kwargs,
+        )
+        segment_ids, token_turn_ids, turn_count = self._encode_segments_with_turn_ids(
+            segments
+        )
+
+        native_ids = self._normalize_token_ids(
+            self.tokenizer.apply_chat_template(
+                messages,
+                tools=tools,
+                tokenize=True,
+                add_generation_prompt=False,
+                return_dict=False,
+                **render_kwargs,
+            )
+        )
+        if segment_ids != native_ids:
+            raise RuntimeError(
+                "Kimi-K3 segment encoding does not match "
+                "apply_chat_template(tokenize=True)"
+            )
+
+        if max_length is not None:
+            native_ids = native_ids[:max_length]
+            token_turn_ids = token_turn_ids[:max_length]
+
+        input_ids = torch.tensor(native_ids, dtype=torch.long)
+        if train_only_last_turn and turn_count:
+            selected_turn = turn_count - 1
+            loss_mask = torch.tensor(
+                [int(turn_id == selected_turn) for turn_id in token_turn_ids],
+                dtype=torch.long,
+            )
+        else:
+            loss_mask = torch.tensor(
+                [int(turn_id >= 0) for turn_id in token_turn_ids],
+                dtype=torch.long,
+            )
+        return input_ids, loss_mask
 
 
 class GLMParser(GeneralParser):

@@ -197,8 +197,34 @@ def safe_conversations_generator(file_path):
     Generator that:
     1. Extracts the 'conversations' field.
     2. Preserves all original fields within each message.
-    3. [Key step] Converts all list/dict-type field values to strings to resolve mixed-type conflicts (e.g., for Arrow compatibility).
+    3. Converts every message field to a string and emits the same message keys
+       on every row so Arrow list-of-struct schemas remain stable across writer
+       batches.
+    4. Stores optional chat renderer controls in one JSON column so every row
+       has the same top-level Arrow schema.
     """
+    renderer_keys = (
+        "thinking",
+        "thinking_effort",
+        "tool_choice",
+        "response_format",
+        "response_schema",
+    )
+    message_keys = set()
+    with open(file_path, "r", encoding="utf-8") as f:
+        for line in f:
+            try:
+                row = json.loads(line)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            raw_convs = row.get("conversations")
+            if not isinstance(raw_convs, list):
+                continue
+            for msg in raw_convs:
+                if isinstance(msg, dict):
+                    message_keys.update(msg)
+    message_keys = sorted(message_keys)
+
     with open(file_path, "r", encoding="utf-8") as f:
         for i, line in enumerate(f):
             line = line.strip()
@@ -227,21 +253,38 @@ def safe_conversations_generator(file_path):
                         # Skip if an element is not a dict (e.g., malformed like ["user", "hi"])
                         continue
 
-                    # 3. [Core logic] Iterate over all fields in the message (role, content, tools, etc.)
-                    new_msg = {}
+                    # Use the complete file-level key set from the first pass.
+                    # Empty strings force Arrow to infer string (rather than
+                    # null) even when a field first appears after writer batch
+                    # 0. Kimi-K3 drops empty optional fields before rendering.
+                    new_msg = {key: "" for key in message_keys}
                     for k, v in msg.items():
-                        # If the value is a list or dict, serialize it to a JSON string
-                        # This ensures Arrow treats the column as string type instead of list/struct
-                        if isinstance(v, (list, dict)):
-                            new_msg[k] = json.dumps(v, ensure_ascii=False)
-                        else:
-                            # Keep primitive types (str, int, float, bool, None) unchanged
+                        if v is None:
+                            new_msg[k] = ""
+                        elif isinstance(v, str):
                             new_msg[k] = v
+                        else:
+                            # Uniform string values avoid bool/int/list/dict
+                            # type drift in the inferred nested Arrow struct.
+                            new_msg[k] = json.dumps(v, ensure_ascii=False)
 
                     cleaned_convs.append(new_msg)
 
-                # Build result with conversations
-                result = {"conversations": cleaned_convs}
+                # Keep top-level field names and types stable for
+                # Dataset.from_generator, including rows that omit tools or
+                # Kimi-K3 renderer controls.
+                result = {
+                    "conversations": cleaned_convs,
+                    "tools": "[]",
+                    "chat_template_kwargs": json.dumps(
+                        {
+                            key: row[key]
+                            for key in renderer_keys
+                            if key in row and row[key] is not None
+                        },
+                        ensure_ascii=False,
+                    ),
+                }
 
                 # Preserve 'tools' field if present
                 if "tools" in row:
@@ -259,15 +302,9 @@ def safe_conversations_generator(file_path):
                                 yield result
                                 continue
 
-                        # Serialize tools to JSON string for Arrow compatibility
-                        # (same treatment as list/dict fields in conversations)
-                        if isinstance(tools, (list, dict)):
-                            result["tools"] = json.dumps(tools, ensure_ascii=False)
-                        else:
-                            # Primitive type, keep as-is
-                            result["tools"] = tools
-                    else:
-                        result["tools"] = []
+                        # Always serialize this column so a file containing
+                        # mixed present/missing tool definitions has one type.
+                        result["tools"] = json.dumps(tools, ensure_ascii=False)
 
                 yield result
 

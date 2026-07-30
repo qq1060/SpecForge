@@ -36,7 +36,13 @@ from tqdm import tqdm
 from transformers import PreTrainedTokenizer
 
 from ..distributed import get_draft_sp_group, get_sp_ring_group
-from .parse import GeneralParser, GLMParser, HarmonyParser, ThinkingParser
+from .parse import (
+    GeneralParser,
+    GLMParser,
+    HarmonyParser,
+    KimiK3Parser,
+    ThinkingParser,
+)
 from .template import TEMPLATE_REGISTRY, ChatTemplate
 
 # define a type called conversation
@@ -112,7 +118,7 @@ def preprocess_conversations(
     max_length: int = 2048,
     is_preformatted: bool = False,
     train_only_last_turn: bool = False,
-    tools: Optional[List[List[Dict]]] = [[]],
+    tools: Optional[List[List[Dict]]] = None,
     **kwargs,
 ) -> Dict[str, List[torch.Tensor]]:
     """
@@ -142,13 +148,47 @@ def preprocess_conversations(
         parser = ThinkingParser(tokenizer, chat_template)
     elif chat_template.parser_type == "glm":
         parser = GLMParser(tokenizer, chat_template)
+    elif chat_template.parser_type == "kimi-k3":
+        parser = KimiK3Parser(tokenizer, chat_template)
     elif chat_template.parser_type == "openai-harmony":
         parser = HarmonyParser(tokenizer, chat_template)
     else:
         raise ValueError(f"Invalid parser type: {chat_template.parser_type}")
+
+    if tools is None:
+        tools = [[] for _ in conversations]
+    if len(tools) != len(conversations):
+        raise ValueError(
+            f"tools has {len(tools)} rows, expected {len(conversations)}"
+        )
+
     kwargs_list = [{} for _ in range(len(conversations))]
+    bundled_kwargs = kwargs.pop("chat_template_kwargs", None)
+    if bundled_kwargs is not None and chat_template.parser_type == "kimi-k3":
+        if len(bundled_kwargs) != len(conversations):
+            raise ValueError(
+                "chat_template_kwargs must have one value per conversation"
+            )
+        for index, value in enumerate(bundled_kwargs):
+            if value in (None, ""):
+                continue
+            if isinstance(value, str):
+                try:
+                    value = json.loads(value)
+                except json.JSONDecodeError as error:
+                    raise ValueError(
+                        "chat_template_kwargs must contain valid JSON"
+                    ) from error
+            if not isinstance(value, dict):
+                raise TypeError("chat_template_kwargs must decode to a dictionary")
+            kwargs_list[index].update(value)
+
     for key, value_list in kwargs.items():
+        if len(value_list) != len(conversations):
+            raise ValueError(f"{key} must have one value per conversation")
         for i, value in enumerate(value_list):
+            if chat_template.parser_type == "kimi-k3" and value is None:
+                continue
             kwargs_list[i][key] = value
     for source, tool, kwargs_item in zip(conversations, tools, kwargs_list):
         if not source:
@@ -259,14 +299,17 @@ def build_eagle3_dataset(
                 for tool_item in tools_raw:
                     if isinstance(tool_item, str):
                         try:
-                            tools.append(json.loads(tool_item))
+                            tool_item = json.loads(tool_item)
                         except json.JSONDecodeError:
                             warnings.warn(
                                 f"Failed to parse tools JSON string: {tool_item[:100]}..."
                             )
-                            tools.append([])
-                    elif isinstance(tool_item, list):
-                        tools.append(tool_item)
+                            tool_item = []
+
+                    if isinstance(tool_item, (list, tuple)):
+                        tools.append(list(tool_item))
+                    elif isinstance(tool_item, dict):
+                        tools.append([tool_item])
                     elif tool_item is None:
                         tools.append([])
                     else:

@@ -250,6 +250,30 @@ TEMPLATE_REGISTRY.register(
 )
 
 TEMPLATE_REGISTRY.register(
+    name="kimi-k3",
+    template=ChatTemplate(
+        assistant_header=None,
+        user_header=None,
+        system_prompt=None,
+        end_of_turn_token=None,
+        parser_type="kimi-k3",
+        enable_thinking=True,
+    ),
+)
+
+TEMPLATE_REGISTRY.register(
+    name="kimi-k3-instruct",
+    template=ChatTemplate(
+        assistant_header=None,
+        user_header=None,
+        system_prompt=None,
+        end_of_turn_token=None,
+        parser_type="kimi-k3",
+        enable_thinking=False,
+    ),
+)
+
+TEMPLATE_REGISTRY.register(
     name="deepseek-v3",
     template=ChatTemplate(
         assistant_header="<｜Assistant｜>",
