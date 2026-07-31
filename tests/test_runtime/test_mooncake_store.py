@@ -3,9 +3,10 @@
 
 The fake stands in for ``MooncakeDistributedStore`` (the subset of its API the
 backend uses), so the FeatureStore contract — generation guard, clone-on-fetch,
-consume-once free, retain mode, auth, hard-pin, max-hold gc, and the fallible-free
-retry seam — is verified locally without a running Mooncake master. A real
-end-to-end test against ``mooncake`` is gated below on the package import.
+consume-once free, retain mode, auth, hard-pin, max-hold gc, the fallible-free
+retry seam, and the forced free of a durably acked sample — is verified locally
+without a running Mooncake master. A real end-to-end test against ``mooncake``
+is gated below on the package import.
 """
 
 import ctypes
@@ -15,6 +16,7 @@ import unittest
 import torch
 
 from specforge.runtime.control_plane.controller import DataFlowController
+from specforge.runtime.control_plane.dp_ack import DPAckController
 from specforge.runtime.control_plane.metadata_store import InMemoryMetadataStore
 from specforge.runtime.data_plane.disaggregated import AuthPolicy
 from specforge.runtime.data_plane.feature_store import (
@@ -38,6 +40,8 @@ class _FakeMooncakeStore:
         self.lease_defer = False  # remove() returns ok but keeps bytes (Mooncake lease)
         self.put_calls = 0
         self.remove_calls = 0
+        self.forced_removes = []  # keys removed with force=True
+        self.leased_keys = set()  # a soft remove of these is refused with -706
 
     def is_exist(self, key):
         return 1 if key in self._d else 0
@@ -63,13 +67,20 @@ class _FakeMooncakeStore:
         ctypes.memmove(ptr, data, n)  # DMA-equivalent write into dst
         return n
 
-    def remove(self, key):
+    def remove(self, key, force=False):
+        # Mirrors the master's binding: remove(key, force=False) -> int, where
+        # force=True skips the lease and replication-task checks.
         self.remove_calls += 1
+        if force:
+            self.forced_removes.append(key)
         if self.fail_remove:
             return -1
+        if not force and key in self.leased_keys:
+            return -706  # lease-blocked; only a forced remove gets through
         if self.lease_defer:
             return 0  # report success but keep the object (lease-deferred free)
         self._d.pop(key, None)
+        self.leased_keys.discard(key)
         return 0
 
 
@@ -282,9 +293,11 @@ class TestMooncakeFeatureStore(unittest.TestCase):
                 self.lease_until[key] = clock() + lease_ttl
                 return super().is_exist(key)
 
-            def remove(self, key):
+            def remove(self, key, force=False):
                 self.remove_calls += 1
-                if clock() < self.lease_until.get(key, 0.0):
+                if force:
+                    self.forced_removes.append(key)
+                elif clock() < self.lease_until.get(key, 0.0):
                     return -706
                 self._d.pop(key, None)
                 return 0
@@ -406,6 +419,240 @@ class TestMooncakeFeatureStore(unittest.TestCase):
         self.assertTrue(_phys_resident(fake))  # bytes physically linger
         with self.assertRaises(KeyError):
             fs.get(ref)  # logically aborted -> KeyError (no use-after-free)
+
+
+def _sample_keys(sid="s0", gen=1, store_id="run0"):
+    return {
+        f"{store_id}/{sid}/g{gen}/{name}"
+        for name in ("hidden_state", "target", "input_ids")
+    }
+
+
+class TestMooncakeDurableAbort(unittest.TestCase):
+    """Terminal cleanup after the optimizer-durable ack must free real bytes.
+
+    A consumed sample still carries a Mooncake read lease, so the ordinary
+    lease-aware remove is refused with -706 and the hard-pinned object survives
+    every bounded retry — that is how consumed samples fill the pool.
+    ``abort_durable`` is the only path allowed to skip that check.
+    """
+
+    def _leased_consumed_sample(self):
+        """A consumed sample whose tensor keys Mooncake still leases."""
+        fake = _FakeMooncakeStore()
+        fs = MooncakeFeatureStore(store=fake, store_id="run0")
+        ref = fs.put(_tensors(), sample_id="s0", metadata=_meta())
+        _, handle = fs.get(ref)
+        fake.leased_keys = set(fake._d)  # the trainer's read lease is still live
+        fs.release(handle)  # lease-aware free -> -706 -> parked, bytes stay pinned
+        self.assertTrue(_phys_resident(fake))
+        self.assertEqual(fs.health()["release_pending"], 1)
+        return fake, fs, ref
+
+    def test_durable_abort_force_removes_what_soft_remove_cannot(self):
+        fake, fs, ref = self._leased_consumed_sample()
+        fs.abort("s0")  # the plain terminal path is still lease-aware -> no free
+        self.assertTrue(_phys_resident(fake))
+        self.assertEqual(fake.forced_removes, [])
+
+        fs.abort_durable("s0", reason="optimizer-boundary-durable-ack")
+
+        # exactly this sample generation's tensor keys, forced, and really gone
+        self.assertEqual(set(fake.forced_removes), _sample_keys())
+        self.assertFalse(_phys_resident(fake))
+        self.assertEqual(fs.health()["release_pending"], 0)
+        self.assertEqual(fs.health()["resident_samples"], 0)
+        self.assertEqual(fs.health()["resident_bytes"], 0)
+        with self.assertRaises(KeyError):
+            fs.get(ref)
+
+    def test_durable_abort_of_untracked_sample_is_a_no_op(self):
+        # Another rank's shard (or an already-freed sample) has no local key
+        # metadata; a forced delete must not be invented for it.
+        fake = _FakeMooncakeStore()
+        fs = MooncakeFeatureStore(store=fake, store_id="run0")
+        fs.abort_durable("never-seen-here")
+        self.assertEqual(fake.forced_removes, [])
+        self.assertEqual(fake.remove_calls, 0)
+
+    def test_durable_abort_of_an_already_deleted_key_is_not_a_failure(self):
+        # SP-replicated shards: two ranks materialize one sample id over one
+        # pool, so both run the durable delete. Whoever forces first wins; the
+        # peer must not fail the collective over an object already gone.
+        class _NotFoundFake(_FakeMooncakeStore):
+            """A real master reports an error for an absent key."""
+
+            def remove(self, key, force=False):
+                if key in self._d:
+                    return super().remove(key, force=force)
+                self.remove_calls += 1
+                if force:
+                    self.forced_removes.append(key)
+                return -700
+
+        fake = _NotFoundFake()
+        rank0 = MooncakeFeatureStore(store=fake, store_id="run0")
+        rank1 = MooncakeFeatureStore(store=fake, store_id="run0")
+        ref = rank0.put(_tensors(), sample_id="s0", metadata=_meta())
+        rank1.get(ref)  # the peer knows the same keys
+
+        rank0.abort_durable("s0")
+        rank1.abort_durable("s0")  # already gone -> freed, not a failure
+
+        self.assertFalse(_phys_resident(fake))
+        self.assertEqual(rank1.health()["release_pending"], 0)
+        self.assertEqual(rank1.health()["resident_samples"], 0)
+
+    def test_force_is_requested_by_no_other_lifetime_path(self):
+        clock = _FakeClock()
+        fake = _FakeMooncakeStore()
+        fs = MooncakeFeatureStore(
+            store=fake,
+            store_id="run0",
+            max_hold_age_s=10.0,
+            max_release_attempts=1,
+            clock=clock,
+        )
+        # consume-once release
+        ref = fs.put(_tensors(), sample_id="released", metadata=_meta())
+        _, handle = fs.get(ref)
+        fs.release(handle)
+        # re-put overwrite cleanup of the prior generation
+        fs.put(_tensors(), sample_id="reput", metadata=_meta())
+        fs.put(_tensors(), sample_id="reput", metadata=_meta())
+        # gc: max-hold sweep plus a release-pending retry
+        fs.put(_tensors(), sample_id="swept", metadata=_meta())
+        fake.fail_remove = True
+        fs.abort("swept")
+        fake.fail_remove = False
+        clock.advance(11.0)
+        fs.gc()
+        # lifecycle drain
+        fs.put(_tensors(), sample_id="drained", metadata=_meta())
+        fake.fail_remove = True
+        fs.abort("drained")
+        drain_feature_store_removals(
+            fs,
+            max_attempts=2,
+            retry_interval_s=0.01,
+            sleep=lambda _interval: setattr(fake, "fail_remove", False),
+        )
+
+        self.assertGreater(fake.remove_calls, 0)
+        self.assertEqual(fake.forced_removes, [])  # every free stayed lease-aware
+        self.assertFalse(_phys_resident(fake, sid="drained"))
+        self.assertEqual(fs.health()["release_pending"], 0)
+
+    def test_failed_force_is_loud_and_keeps_the_pending_keys(self):
+        fake, fs, _ref = self._leased_consumed_sample()
+        fake.fail_remove = True  # the forced remove itself fails
+
+        with self.assertRaises(RuntimeError) as raised:
+            fs.abort_durable("s0", reason="optimizer-boundary-durable-ack")
+
+        message = str(raised.exception)
+        self.assertIn("could not force-remove", message)
+        self.assertIn("optimizer-boundary-durable-ack", message)
+        self.assertIn("run0/s0/g1/hidden_state", message)  # diagnosable keys
+        self.assertEqual(set(fake.forced_removes), _sample_keys())
+        # No silent success: the sample stays pinned, tracked and retryable.
+        self.assertTrue(_phys_resident(fake))
+        self.assertEqual(fs.health()["release_pending"], 1)
+        self.assertEqual(fs.health()["resident_samples"], 1)
+
+        fake.fail_remove = False
+        fake.leased_keys.clear()  # lease finally expires
+        report = drain_feature_store_removals(fs, max_attempts=1, retry_interval_s=0.0)
+        self.assertEqual(report["removed"], 1)  # metadata survived for the retry
+        self.assertFalse(_phys_resident(fake))
+        self.assertEqual(set(fake.forced_removes), _sample_keys())  # drain: no force
+
+
+class TestDPAckDurableMooncakeCleanup(unittest.TestCase):
+    """DPAck's post-commit cleanup, end to end against the Mooncake backend."""
+
+    def _committed(self, ledger, **controller_kwargs):
+        fake = _FakeMooncakeStore()
+        fs = MooncakeFeatureStore(store=fake, store_id="run0")
+        ref = fs.put(_tensors(), sample_id="s0", metadata=_meta())
+        _, handle = fs.get(ref)
+        fake.leased_keys = set(fake._d)  # consumed, but the read lease lingers
+        fs.release(handle)
+        controller = DPAckController(
+            "run0", metadata_store=ledger, feature_store=fs, **controller_kwargs
+        )
+        controller.commit_samples("w0", [ref])
+        return fake, fs, controller
+
+    def test_durable_ack_force_frees_only_after_the_marker(self):
+        ledger = InMemoryMetadataStore()
+        fake, fs, controller = self._committed(ledger)
+        observed = []
+        durable_abort = fs.abort_durable
+
+        def observe(sample_id, *, reason):
+            observed.append((sample_id, reason, ledger.durable_marker()))
+            return durable_abort(sample_id, reason=reason)
+
+        fs.abort_durable = observe
+        controller.ack_train_refs("t0", ["s0"], global_step=5, optimizer_durable=True)
+
+        self.assertEqual(len(observed), 1)
+        sample_id, reason, marker = observed[0]
+        self.assertEqual(sample_id, "s0")
+        self.assertEqual(reason, "optimizer-boundary-durable-ack")
+        # the durable transaction was already committed when the delete ran
+        self.assertEqual(marker["global_step"], 5)
+        self.assertTrue(marker["optimizer_durable"])
+        self.assertIn("s0", marker["acked"])
+        # ... and the delete actually reclaimed the pinned objects
+        self.assertEqual(set(fake.forced_removes), _sample_keys())
+        self.assertFalse(_phys_resident(fake))
+        self.assertEqual(fs.health()["resident_samples"], 0)
+
+    def test_nothing_is_deleted_before_the_durable_boundary(self):
+        ledger = InMemoryMetadataStore()
+        fake, fs, controller = self._committed(ledger)
+        # A non-optimizer-durable ack is not the boundary: no free at all.
+        controller.ack_train_refs("t0", ["s0"], global_step=1, optimizer_durable=False)
+        self.assertTrue(_phys_resident(fake))
+        self.assertEqual(fake.forced_removes, [])
+
+        # Neither is a boundary whose commit broadcast reports another rank's
+        # failure -- this rank must keep its shard.
+        failing = InMemoryMetadataStore()
+        fake, fs, controller = self._committed(
+            failing,
+            is_authority=False,
+            sync_error=lambda _error: "RuntimeError: authority commit failed",
+        )
+        with self.assertRaisesRegex(RuntimeError, "durable DP acknowledgement failed"):
+            controller.ack_train_refs(
+                "t0", ["s0"], global_step=2, optimizer_durable=True
+            )
+        self.assertTrue(_phys_resident(fake))
+        self.assertEqual(fake.forced_removes, [])
+
+    def test_failed_force_delete_fails_the_ack(self):
+        ledger = InMemoryMetadataStore()
+        fake, fs, controller = self._committed(ledger)
+        fake.fail_remove = True
+
+        with self.assertRaises(RuntimeError) as raised:
+            controller.ack_train_refs(
+                "t0", ["s0"], global_step=7, optimizer_durable=True
+            )
+
+        message = str(raised.exception)
+        self.assertIn("rank-local feature cleanup failed", message)
+        self.assertIn("could not force-remove", message)
+        # The authority transaction stays durable (it preceded cleanup) while the
+        # unreclaimed objects stay visible to the lifecycle drain.
+        marker = ledger.durable_marker()
+        self.assertTrue(marker["optimizer_durable"])
+        self.assertIn("s0", marker["acked"])
+        self.assertTrue(_phys_resident(fake))
+        self.assertEqual(fs.health()["release_pending"], 1)
 
 
 class TestMooncakeFeatureStoreWireContract(unittest.TestCase):

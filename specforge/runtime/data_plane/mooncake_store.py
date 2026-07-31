@@ -42,13 +42,23 @@ calls :meth:`drain_pending_removals`, a separate bounded retry that raises if
 physical removal never succeeds; failed hard-pinned objects are never silently
 dropped from bookkeeping.
 
-Concurrency: ``release``/``abort``/``gc`` hold ``self._lock`` across the
-``remove()`` RPC. The lock is what makes consume-once free race-free against a
-concurrent ``get()`` (it prevents a re-lease between "decide to free" and the
-remote delete), exactly as ``SharedDirFeatureStore`` holds its lock across
-``os.remove``. For the offline single-consumer path this is fine; a high-fanout
-online deployment that wants the ``remove()`` RPC off the critical section needs
-a tombstone-then-free protocol — a follow-up tied to the shared metadata index.
+That lease-aware retry chain is right for every *speculative* free, but it is
+not enough for a sample the run has finished with: a live read lease makes
+``remove()`` fail with -706, and a bounded retry that gives up leaves a consumed
+hard-pinned object in the pool forever. :meth:`abort_durable` is the terminal
+counterpart used only after the optimizer-durable distributed ack, where no
+reader may legally resolve the keys again — it removes with ``force=True``
+(skipping Mooncake's lease/replication checks) and raises rather than parking a
+silent failure.
+
+Concurrency: ``release``/``abort``/``abort_durable``/``gc`` hold ``self._lock``
+across the ``remove()`` RPC. The lock is what makes consume-once free race-free
+against a concurrent ``get()`` (it prevents a re-lease between "decide to free"
+and the remote delete), exactly as ``SharedDirFeatureStore`` holds its lock
+across ``os.remove``. For the offline single-consumer path this is fine; a
+high-fanout online deployment that wants the ``remove()`` RPC off the critical
+section needs a tombstone-then-free protocol — a follow-up tied to the shared
+metadata index.
 """
 
 from __future__ import annotations
@@ -314,11 +324,30 @@ class MooncakeFeatureStore(FeatureStore):
                 f"mooncake get_into short read for {key}: got {rc} of {nb} bytes"
             )
 
-    def _store_remove(self, key: str) -> bool:
-        """Best-effort physical free. Returns True on confirmed removal."""
+    def _store_remove(self, key: str, *, force: bool = False) -> bool:
+        """Best-effort physical free. Returns True on confirmed removal.
+
+        ``force=True`` asks Mooncake to skip its lease and replication-task
+        checks, which is the only way a delete succeeds while a read lease is
+        still alive (a plain ``remove`` returns -706 there). It is reserved for
+        :meth:`abort_durable`, whose caller has already proven no reader may
+        legally touch the object again.
+        """
         try:
-            rc = self._store.remove(key)
+            if force:
+                rc = self._store.remove(key, force=True)
+            else:
+                rc = self._store.remove(key)
         except Exception:  # pragma: no cover - transient RPC failure
+            if force:
+                # The caller turns this into a loud durable-cleanup failure, but
+                # only the traceback distinguishes a transient RPC error from a
+                # client too old to accept the force flag at all.
+                logger.warning(
+                    "mooncake forced remove of %s raised; counted as not freed",
+                    key,
+                    exc_info=True,
+                )
             return False
         return rc is None or int(rc) == 0
 
@@ -560,6 +589,37 @@ class MooncakeFeatureStore(FeatureStore):
         return out, gen
 
     # -- lifetime ----------------------------------------------------------
+    def _remove_tensor_keys(
+        self,
+        sample_id: str,
+        *,
+        force: bool = False,
+        confirm_absent_on_failure: bool = True,
+    ) -> List[str]:
+        """Remove every tensor object; return the keys not confirmed gone.
+
+        Order matters against Mooncake's lease semantics: an is_exist probe
+        GRANTS a read lease, and a (non-forced) remove during any live lease
+        fails (-706). So each key is removed FIRST. The optional exist probe
+        runs only after a failed remove, purely to classify "already gone" as
+        freed — that is what keeps a sample another rank already deleted from
+        reading as a failure. Retry loops disable the probe because probing a
+        still-live key would renew its lease and make every following
+        non-forced remove fail again.
+        """
+        gen = self._generation.get(sample_id)
+        if gen is None:
+            return []  # nothing tracked to remove (already freed)
+        unfreed: List[str] = []
+        for name in self._sample_names.get(sample_id, []):
+            key = self._tkey(sample_id, gen, name)
+            if self._store_remove(key, force=force):
+                continue
+            if confirm_absent_on_failure and not self._store_exists(key):
+                continue  # already gone (freed remotely) counts as freed
+            unfreed.append(key)
+        return unfreed
+
     def _try_physical_free(
         self,
         sample_id: str,
@@ -568,25 +628,15 @@ class MooncakeFeatureStore(FeatureStore):
     ) -> bool:
         """Remove all tensor objects. False on a retryable RPC failure.
 
-        Order matters against Mooncake's lease semantics: an is_exist probe
-        GRANTS a read lease, and a remove during any live lease fails (-706).
-        So each key is removed FIRST. The optional exist probe runs only after a
-        failed remove, purely to classify "already gone" as freed. Retry loops
-        disable that probe because probing a still-live key would renew its
-        lease and make every following remove fail again.
+        Lease-aware (non-forced) removal: release, gc and lifecycle drain all
+        free through here, and put()'s prior-generation cleanup calls
+        ``_store_remove`` with the same default, so none of them can delete an
+        object Mooncake still considers leased. Only :meth:`abort_durable`
+        bypasses that check.
         """
-        gen = self._generation.get(sample_id)
-        if gen is None:
-            return True  # nothing tracked to remove (already freed)
-        ok = True
-        for name in self._sample_names.get(sample_id, []):
-            key = self._tkey(sample_id, gen, name)
-            if self._store_remove(key):
-                continue
-            if confirm_absent_on_failure and not self._store_exists(key):
-                continue  # already gone (freed remotely) counts as freed
-            ok = False
-        return ok
+        return not self._remove_tensor_keys(
+            sample_id, confirm_absent_on_failure=confirm_absent_on_failure
+        )
 
     def _free_bookkeeping_locked(self, sample_id: str) -> int:
         """Drop in-process tracking for a sample. Returns bytes accounted freed."""
@@ -635,6 +685,40 @@ class MooncakeFeatureStore(FeatureStore):
                 self._free_bookkeeping_locked(sample_id)
             else:
                 self._release_pending.setdefault(sample_id, 0)
+
+    def abort_durable(self, sample_id: str, *, reason: str = "durable-ack") -> None:
+        """Terminal free once a durable ack guarantees nobody may read again.
+
+        :meth:`abort` frees with a lease-aware ``remove()``, which Mooncake
+        refuses (-706) while the consumer's read lease on the object is still
+        alive. The sample then only lands in ``_release_pending``, and the
+        bounded gc/drain retries can give up — leaving a consumed, hard-pinned
+        object occupying the pool for the rest of the run. After the authority
+        has committed the ack + optimizer marker and broadcast that success, no
+        reader may legally resolve these keys again, so the lease check is
+        exactly what must be skipped: every tensor key of the tracked
+        generation is removed with ``force=True`` and the sample's resident and
+        release-pending bookkeeping is dropped in the same critical section.
+
+        Raises when a forced remove is still not confirmed. The sample stays in
+        ``_release_pending`` with its generation/key metadata so lifecycle
+        drain can retry it and :class:`DPAckController` can surface the failure
+        across ranks instead of reporting a clean durable cleanup.
+        """
+        with self._lock:
+            gen = self._generation.get(sample_id)
+            if gen is not None:
+                self._freed.add((sample_id, gen))  # immediate logical free
+            unfreed = self._remove_tensor_keys(sample_id, force=True)
+            if not unfreed:
+                self._free_bookkeeping_locked(sample_id)
+                return
+            self._release_pending.setdefault(sample_id, 0)
+        raise RuntimeError(
+            f"MooncakeFeatureStore {self.store_id} could not force-remove "
+            f"sample {sample_id} generation {gen} after the durable ack "
+            f"({reason}); still pinned: {unfreed}"
+        )
 
     def drain_pending_removals(
         self,

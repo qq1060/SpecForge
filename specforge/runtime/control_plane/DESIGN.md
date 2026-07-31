@@ -61,8 +61,12 @@ Rank 0 is the single bookkeeping authority:
 Non-authority ranks participate in the gather but never write the durable
 ledger. After rank 0 broadcasts commit success, every rank removes only its
 local feature ids and collectively reports cleanup failures before inbox ack.
-One-rank runs use this exact path as well; there is no direct-channel consumer
-branch.
+That post-commit removal is terminal: a backend exposing `abort_durable`
+(Mooncake) deletes the objects with a forced remove, because a consumed
+sample's read lease would otherwise defer the free until a bounded retry gives
+up and leaves the object hard-pinned. A failed forced delete is reported, never
+swallowed. One-rank runs use this exact path as well; there is no
+direct-channel consumer branch.
 
 Inbox queue acknowledgements happen after each materialized micro-batch and are
 forwarded by the distributor to the source channel's consumed counter. Durable
