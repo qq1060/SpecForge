@@ -29,6 +29,10 @@ from typing import Callable, List, Optional
 
 from specforge.runtime.control_plane.controller import DataFlowController
 
+# Cleanup reason recorded on the feature store for a sample the authority has
+# already made optimizer-durable. Both cleanup paths use the one string.
+_DURABLE_ACK_REASON = "optimizer-boundary-durable-ack"
+
 
 def gather_id_union(ids: List[str]) -> List[str]:
     """All-gather each rank's sample_ids; return the rank-ordered, deduped union.
@@ -109,9 +113,11 @@ class DPAckController(DataFlowController):
 
     Every rank owns a separate feature-store client and may have materialized
     only its own DP shard.  Once rank 0 commits the union and broadcasts success,
-    each rank deletes only its local ``sample_ids`` through its own store.  A
-    second all-rank error collective completes before any caller may advance its
-    inbox acknowledgement; the distributor then mirrors those
+    each rank deletes only its local ``sample_ids`` through its own store — the
+    durable marker is what licenses a physical, non-negotiable delete, so the
+    deletion goes through the store's terminal ``abort_durable`` when it has
+    one.  A second all-rank error collective completes before any caller may
+    advance its inbox acknowledgement; the distributor then mirrors those
     optimizer-boundary counts onto the source counter.
     """
 
@@ -170,9 +176,7 @@ class DPAckController(DataFlowController):
             failures = []
             for sample_id in local_ids:
                 try:
-                    self.feature_store.abort(
-                        sample_id, reason="optimizer-boundary-durable-ack"
-                    )
+                    self._delete_durably_acked(sample_id)
                 except BaseException as exc:
                     failures.append(f"{sample_id}: {type(exc).__name__}: {exc}")
             if failures:
@@ -183,6 +187,22 @@ class DPAckController(DataFlowController):
                 "durable DP acknowledgement committed, but rank-local feature "
                 f"cleanup failed: {cleanup_error}"
             )
+
+    def _delete_durably_acked(self, sample_id: str) -> None:
+        """Physically free one rank-local sample after the durable commit.
+
+        A remote store's plain ``abort`` is lease-aware, so a just-consumed
+        sample can survive it and stay hard-pinned in the pool. Backends that
+        expose a terminal ``abort_durable`` (Mooncake) skip the lease check
+        here — the durable marker already forbids any further read — and raise
+        instead of parking a silent failure, which the caller aggregates across
+        ranks. Stores that free synchronously keep using ``abort``.
+        """
+        durable_abort = getattr(self.feature_store, "abort_durable", None)
+        if callable(durable_abort):
+            durable_abort(sample_id, reason=_DURABLE_ACK_REASON)
+            return
+        self.feature_store.abort(sample_id, reason=_DURABLE_ACK_REASON)
 
 
 __all__ = ["DPAckController", "gather_id_union"]

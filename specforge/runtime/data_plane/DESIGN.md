@@ -146,10 +146,13 @@ Queue acknowledgement has two layers in online disaggregation. Materialization
 only releases the feature read lease. At the optimizer boundary,
 `DPAckController` gathers every rank's sample ids, rank 0 records one durable
 ledger transaction, then every rank removes only its own shard through its own
-feature-store client. A second cleanup-error collective completes before each
-private inbox advances its exact acknowledged prefix. This ordering keeps
-producer backpressure and restart accounting aligned with durable optimizer
-progress.
+feature-store client. That removal is the terminal one: Mooncake's
+`abort_durable` force-removes the sample's tensor keys, because the lease-aware
+remove used by `release`/`gc` is refused while the just-dropped read lease is
+alive and would leave the consumed object hard-pinned in the pool. A second
+cleanup-error collective completes before each private inbox advances its exact
+acknowledged prefix. This ordering keeps producer backpressure and restart
+accounting aligned with durable optimizer progress.
 
 ## Attempt lifecycle
 
